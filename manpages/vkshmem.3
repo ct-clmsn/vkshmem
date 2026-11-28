@@ -1,0 +1,258 @@
+.\" Copyright (c) 2026 Hidden Layer, LLC (Christopher Taylor)
+.\" Distributed under the Boost Software License, Version 1.0.
+.TH VKSHMEM 3 "2026-11-27" "vkshmem 0.1.0" "vkshmem Programmer's Manual"
+.SH NAME
+vkshmem_init, vkshmem_wait_for_drain, vkshmem_finalize,
+vkshmem_get_storage_buffer, vkshmem_host_malloc, vkshmem_host_free,
+vkshmem_put, vkshmem_get, vkshmem_quiet, vkshmem_fence, vkshmem_barrier,
+vkshmem_atomic_add, vkshmem_fetch_add, vkshmem_compare_swap,
+vkshmem_put_signal, vkshmem_putmem, vkshmem_getmem
+\- host-side API of the vkshmem distributed shared-memory GPU runtime
+.SH SYNOPSIS
+.nf
+.B #include <vkshmem.h>
+
+void vkshmem_init(VkPhysicalDevice physicalDevice, VkDevice device,
+                  VkInstance instance, size_t userHeapSize,
+                  uint32_t activeWarps, int workerCoreId);
+void vkshmem_wait_for_drain(void);
+void vkshmem_finalize(void);
+VkBuffer vkshmem_get_storage_buffer(void);
+
+size_t vkshmem_host_malloc(size_t size_bytes);
+void vkshmem_host_free(void);
+
+void vkshmem_put(size_t offset, int val, int target_pe);
+void vkshmem_get(size_t offset, int target_pe);
+void vkshmem_quiet(void);
+void vkshmem_fence(void);
+void vkshmem_barrier(void);
+void vkshmem_atomic_add(size_t offset, int val, int target_pe);
+int  vkshmem_fetch_add(size_t offset, int val, int target_pe);
+int  vkshmem_compare_swap(size_t offset, int cond, int val, int target_pe);
+void vkshmem_put_signal(size_t dest_offset, int val, size_t sig_offset,
+                        uint64_t sig_val, int target_pe);
+void vkshmem_putmem(size_t dest_offset, size_t src_offset,
+                    size_t size_bytes, int target_pe);
+void vkshmem_getmem(size_t dest_offset, size_t src_offset,
+                    size_t size_bytes, int target_pe);
+.fi
+.PP
+Link with an OpenSHMEM-enabled compiler, for example:
+.PP
+.nf
+oshcc app.c \-lvkshmem \-lvulkan \-pthread \-o app
+.fi
+.SH DESCRIPTION
+.B vkshmem
+extends the OpenSHMEM partitioned global address space (PGAS) to Vulkan
+compute shaders.  The host API allocates one OpenSHMEM symmetric heap whose
+first bytes are a control header and whose remaining bytes are user-visible
+shared memory.  The header is imported into Vulkan as host-pointer memory and
+bound to a
+.B VkBuffer
+so that GPU shaders and the host can exchange commands through per-warp
+ring queues.
+.PP
+A background
+.B mailbox worker
+thread polls those queues and translates shader commands into OpenSHMEM
+operations.  Most host wrapper functions append a command to host warp queue
+0 instead of executing an OpenSHMEM call directly; use
+.BR vkshmem_quiet ()
+or
+.BR vkshmem_wait_for_drain ()
+to establish completion.  Processing elements are numbered from 0 to
+.IR shmem_n_pes()\-1 .
+All offsets used by this API are byte offsets relative to the start of the
+user heap, i.e. immediately after
+.BR VkShmemExtendedHeapHeader .
+.SS Lifecycle
+.TP
+.BI "vkshmem_init(physicalDevice, device, instance, userHeapSize, activeWarps, workerCoreId)"
+Initializes OpenSHMEM with
+.BR shmem_init (3),
+allocates a symmetric heap of
+.B sizeof(VkShmemExtendedHeapHeader) + userHeapSize
+bytes, imports it into Vulkan, creates the storage buffer, and starts the
+mailbox worker thread.
+.I activeWarps
+is clamped to
+.BR MAX_WARPS_PER_DEVICE .
+If
+.I workerCoreId
+is non-negative the worker thread is pinned to that CPU core.  Call this
+after creating the Vulkan instance/device and before binding the storage
+buffer descriptor in a shader.
+.TP
+.B vkshmem_wait_for_drain()
+Spins until every active warp queue is empty, then calls
+.BR shmem_quiet ().
+Use this before tearing down GPU work that may still be enqueuing commands.
+.TP
+.B vkshmem_finalize()
+Drains the queues, stops and joins the worker thread, waits for the device to
+become idle, destroys the storage buffer and imported memory, and calls
+.BR vkDestroyDevice ()
+and
+.BR vkDestroyInstance ()
+using the handles previously passed to
+.BR vkshmem_init ().
+It then frees the symmetric heap and calls
+.BR shmem_finalize ().
+The device and instance must not be used afterwards.
+.TP
+.B vkshmem_get_storage_buffer()
+Returns the
+.B VkBuffer
+backing the symmetric heap.  Bind it at descriptor set 0, binding 0 for
+GLSL shaders that include
+.BR vkshmem.glsl .
+.SS Allocation
+.TP
+.BI "vkshmem_host_malloc(size_bytes)"
+Records a bump-allocated, 8-byte-aligned region in the heap header and returns
+its
+.I allocation index
+(which is also the index into
+.BR heap->allocations ),
+not a pointer.  Pass this index to the GLSL helper
+.BR vkshmem_allocation_index ()
+to obtain the byte offset.  Returns
+.B (size_t)-1
+if the runtime is not initialized or if more than
+.B MAX_ALLOCATIONS
+(64) regions have been requested.
+.TP
+.B vkshmem_host_free()
+Resets the allocation count and clears every allocation entry.  It frees all
+recorded allocations at once; there is no per-index free.
+.SS Host wrappers
+.TP
+.BI "vkshmem_put(offset, val, target_pe)"
+Enqueues a non-blocking 32-bit scalar put to
+.IR target_pe .
+.TP
+.BI "vkshmem_get(offset, target_pe)"
+Enqueues a non-blocking 32-bit scalar get from
+.IR target_pe .
+There is no return value; completion must be observed with
+.BR vkshmem_quiet ()
+or
+.BR vkshmem_wait_for_drain ().
+.TP
+.B vkshmem_quiet()
+Enqueues a quiet operation, which flushes all preceding non-blocking puts and
+gets issued by the mailbox worker.
+.TP
+.B vkshmem_fence()
+Enqueues an OpenSHMEM fence, ordering operations to the same target PE.
+.TP
+.B vkshmem_barrier()
+Enqueues a quiet followed by
+.BR shmem_barrier_all ().
+.TP
+.BI "vkshmem_atomic_add(offset, val, target_pe)"
+Enqueues a 32-bit integer atomic add.
+.TP
+.BI "vkshmem_fetch_add(offset, val, target_pe)"
+Performs
+.B shmem_int_atomic_fetch_add
+directly on the local mapping and returns the previous value.  It is not
+queued.
+.TP
+.BI "vkshmem_compare_swap(offset, cond, val, target_pe)"
+Performs
+.B shmem_int_atomic_compare_swap
+directly and returns the previous value.  It is not queued.
+.TP
+.BI "vkshmem_put_signal(dest_offset, val, sig_offset, sig_val, target_pe)"
+Enqueues a put with an OpenSHMEM signal set to
+.IR sig_val .
+.I sig_offset
+is the byte offset of the 64-bit signal word.
+.TP
+.BI "vkshmem_putmem(dest_offset, src_offset, size_bytes, target_pe)"
+Enqueues a non-blocking bulk put from the local heap at
+.I src_offset
+to the symmetric heap of
+.I target_pe
+at
+.IR dest_offset .
+.TP
+.BI "vkshmem_getmem(dest_offset, src_offset, size_bytes, target_pe)"
+Enqueues a non-blocking bulk get from
+.I src_offset
+on
+.I target_pe
+into the local heap at
+.IR dest_offset .
+.SH DATA TYPES
+.TP
+.B ShmemCommandPacket
+The 28-byte command record used by both host and shader producers: operation
+type, heap offset, target PE, argument value, compare value, signal offset,
+and 64-bit signal value.
+.TP
+.B WarpQueue
+A pair of atomic head/tail indices and a ring of
+.B PER_WARP_QUEUE_CAPACITY
+(64) packets.  There are up to
+.B MAX_WARPS_PER_DEVICE
+(32) queues.
+.TP
+.B AllocationEntry
+An offset/size pair describing one host allocation.
+.TP
+.B VkShmemExtendedHeapHeader
+The leading fields of the symmetric heap: device and PE counts, the local PE
+rank, the active warp count, the allocation count, epoch state, the allocation
+table, and the warp queues.  The user heap begins immediately after this
+structure and its layout must match the block declared in
+.BR vkshmem.glsl .
+.SH EXAMPLE
+.nf
+VkBuffer buf;
+VkDevice dev;              /* created by the application */
+VkInstance inst;           /* created by the application */
+VkPhysicalDevice physdev;  /* selected by the application */
+
+vkshmem_init(physdev, dev, inst, 64 * 1024 * 1024, 4, 1);
+size_t region = vkshmem_host_malloc(4096);
+buf = vkshmem_get_storage_buffer();
+
+/* bind buf at set=0, binding=0; dispatch shaders including vkshmem.glsl */
+
+vkshmem_quiet();
+vkshmem_wait_for_drain();
+vkshmem_finalize();        /* also destroys dev and inst */
+.fi
+.SH NOTES
+.B vkshmem
+requires an OpenSHMEM implementation and a Vulkan 1.3-capable device with
+host-pointer memory import support.  Build consumers with
+.B oshcc
+(or another OpenSHMEM-aware compiler); the installed pkg-config file exposes
+the detected compiler through its
+.B oshcc
+variable.
+.PP
+The enqueuing wrappers are deliberately asynchronous and the ring has finite
+capacity.  Applications must insert quiet/drain operations often enough to
+prevent producers from lapping consumers.
+.PP
+The epoch fields used by the GLSL helpers
+.BR vkshmem_current_epoch ()
+and
+.BR vkshmem_commit_epoch ()
+are declared in the shader-side header.  Applications using those helpers
+must keep the C and GLSL header layouts in sync.
+.SH SEE ALSO
+.BR vkshmem.glsl (3),
+.BR shmem_init (3),
+.BR shmem_quiet (3),
+.BR vkCreateBuffer (3)
+.SH AUTHORS
+Christopher Taylor, Hidden Layer, LLC.
+.SH COPYRIGHT
+Copyright (c) 2026 Hidden Layer, LLC.  Boost Software License, Version 1.0.

@@ -1,0 +1,29 @@
+#
+# Copyright (c) 2026 Hidden Layer, LLC (Christopher Taylor)
+#
+# Distributed under the Boost Software License, Version 1.0. (See accompanying
+# file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
+#
+
+# pkg-config template for an installed vkshmem build.
+# Configured by CMake into pkgconfig/vkshmem.pc and installed to
+# ${libdir}/pkgconfig.
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@CMAKE_INSTALL_FULL_LIBDIR@
+includedir=@CMAKE_INSTALL_FULL_INCLUDEDIR@
+
+Name: vkshmem
+Description: Vulkan + OpenSHMEM distributed shared-memory GPU runtime
+Version: @PROJECT_VERSION@
+URL: https://github.com/ct-clmsn/vkshmem
+Requires.private: @VKSHMEM_PKGCONFIG_REQUIRES_PRIVATE@
+Libs: -L${libdir} -lvkshmem
+Libs.private: @VKSHMEM_PKGCONFIG_LIBS_PRIVATE@
+Cflags: -I${includedir}
+
+# Extra variables for consumers:
+#   oshcc            - OpenSHMEM-aware compiler detected at build time
+#   glsl_include_dir - directory containing vkshmem.glsl
+oshcc=@VKSHMEM_OSHCC@
+glsl_include_dir=${includedir}

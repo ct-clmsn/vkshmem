@@ -1,0 +1,256 @@
+.\" Copyright (c) 2026 Hidden Layer, LLC (Christopher Taylor)
+.\" Distributed under the Boost Software License, Version 1.0.
+.TH VKSHMEM_GLSL 3 "2026-11-27" "vkshmem 0.1.0" "vkshmem Programmer's Manual"
+.SH NAME
+vkshmem.glsl \- GLSL device-side API for the vkshmem runtime
+.SH SYNOPSIS
+.nf
+.B #include "vkshmem.glsl"
+
+/* Declared by the header; bind the vkshmem storage buffer here: */
+layout(set = 0, binding = 0) buffer VkShmemExtendedHeap {
+    uint num_vulkan_devices;
+    uint current_vulkan_device_id;  // GPU device index within this PE
+    uint num_host_pes;
+    uint my_pe;                     // OpenSHMEM PE rank of this process
+    uint total_active_warps;
+    uint allocation_count;
+    uint active_epoch;
+    uint completed_epoch;
+    uint watermark_pending_ops;
+    AllocationEntry allocations[64];
+    WarpQueue warp_queues[32];
+    uint user_heap_data[];
+} vkshmem_heap;
+.fi
+.PP
+Typical compile command:
+.PP
+.nf
+glslc \-\-target-env=vulkan1.3 \-fshader-stage=compute \\
+      \-I<vkshmem-include-dir> shader.comp \-o shader.spv
+.fi
+.SH DESCRIPTION
+The
+.B vkshmem.glsl
+header provides the shader side of the vkshmem runtime.  It declares the
+layout of the shared heap, a set of allocation and epoch helpers, a low-level
+enqueue primitive, and wrappers matching the host API.  Together these let a
+compute shader read and write the symmetric heap and request OpenSHMEM
+operations from the host mailbox worker without blocking inside the shader.
+.PP
+The buffer declared at set 0, binding 0 must be bound to the
+.B VkBuffer
+returned by
+.BR vkshmem_get_storage_buffer (3).
+.I user_heap_data
+is the user-visible portion of the symmetric heap; offsets passed to the API
+are byte offsets into it.  Scalar values are 32-bit and are addressed as
+.I offset / 4
+array elements.
+.SH CONSTANTS
+.TP
+.B VKSHMEM_WARP_SIZE
+.B 16u .
+Number of invocations per logical warp used to derive the destination queue.
+.TP
+.B VKSHMEM_QUEUE_CAP
+.B 64u .
+Number of packet slots in each warp queue; must match
+.B PER_WARP_QUEUE_CAPACITY
+in
+.BR vkshmem.h .
+.TP
+.B VKSHMEM_WATERMARK_BATCH
+.B 16u .
+Number of watermarked bulk puts between automatic quiet commands.
+.SH ALLOCATION HELPERS
+.TP
+.BI "uint vkshmem_allocation_count()"
+Returns the number of allocations recorded on the host with
+.BR vkshmem_host_malloc (3).
+.TP
+.BI "uint vkshmem_allocation_index(uint entry)"
+Returns the byte offset of allocation
+.IR entry ,
+or 0 when
+.I entry
+is out of range.
+.TP
+.BI "uint vkshmem_epoch_base_offset(uint alloc_entry, uint epoch_idx)"
+Returns the base offset of one half of an allocation, split for double
+buffering.  The half size is the allocation size divided by two, rounded down
+to a 16-byte boundary.
+.SH EPOCH HELPERS
+.TP
+.B vkshmem_current_epoch()
+Returns
+.B active_epoch & 1u ,
+the bank currently being filled by the GPU.
+.TP
+.B vkshmem_commit_epoch()
+Enqueues a quiet, toggles
+.BR active_epoch ,
+increments
+.BR completed_epoch ,
+and issues a buffer memory barrier.  Call this after all work for the current
+epoch has been submitted.
+.SH LOW-LEVEL ENQUEUE
+.TP
+.BI "void vkshmem_enqueue(uint op, uint offset, uint target, uint arg, uint cmp, uint sig_off, uint64_t sig_val)"
+Appends a command packet to the queue selected by
+.BR "gl_GlobalInvocationID.x / VKSHMEM_WARP_SIZE % total_active_warps" .
+The command is dropped if the queue is full.  A
+.B memoryBarrierBuffer()
+is issued after the append so the host worker observes the packet.  Most
+applications should use the typed wrappers below instead.
+.SH DEVICE-SIDE API
+.TP
+.BI "void vkshmem_put(uint offset, int val, uint target_pe)"
+Writes a 32-bit value directly when
+.I target_pe
+is the current device; otherwise enqueues a remote put.
+.TP
+.BI "void vkshmem_get(uint offset, uint target_pe)"
+Enqueues a remote get.  The result is not returned by the function; a
+subsequent quiet/drain must be observed before the local heap is read.
+.TP
+.B vkshmem_quiet()
+Enqueues a quiet that flushes outstanding non-blocking operations.
+.TP
+.B vkshmem_fence()
+Enqueues an ordering fence for operations to the same target PE.
+.TP
+.B vkshmem_barrier()
+Enqueues a barrier operation; the host worker performs a quiet followed by
+.BR shmem_barrier_all ().
+.TP
+.BI "void vkshmem_atomic_add(uint offset, int val, uint target_pe)"
+Performs a local
+.B atomicAdd
+when the target is the current device, otherwise enqueues a remote atomic add.
+.TP
+.BI "int vkshmem_fetch_add(uint offset, int val, uint target_pe)"
+Returns the previous value for a local target via
+.BR atomicAdd .
+For a remote target the operation is enqueued and 0 is returned.
+.TP
+.BI "int vkshmem_compare_swap(uint offset, int cond, int val, uint target_pe)"
+Returns the previous value for a local target via
+.BR atomicCompSwap .
+For a remote target the operation is enqueued and 0 is returned.
+.TP
+.BI "void vkshmem_put_signal(uint dest_offset, int val, uint sig_offset, uint64_t sig_val, uint target_pe)"
+Enqueues a put with a 64-bit signal value, using
+.B SHMEM_SIGNAL_SET
+semantics on the host.
+.TP
+.BI "void vkshmem_putmem(uint dest_offset, uint src_offset, uint size_bytes, uint target_pe)"
+Alias for
+.BR vkshmem_putmem_watermarked ().
+.TP
+.BI "void vkshmem_putmem_watermarked(uint dest_offset, uint src_offset, uint size_bytes, uint target_pe)"
+Enqueues a non-blocking bulk put.  Every
+.B VKSHMEM_WATERMARK_BATCH
+enqueues a coalesced quiet is appended, avoiding one host flush per transfer.
+.TP
+.BI "void vkshmem_getmem(uint dest_offset, uint src_offset, uint size_bytes, uint target_pe)"
+Enqueues a non-blocking bulk get.  The host worker applies a safety-net quiet
+after a fixed number of batched non-blocking operations.
+.SH COMMAND OPCODES
+The following operation codes are consumed by the host mailbox worker and are
+visible through
+.BR vkshmem_enqueue ():
+.TP
+.B 1
+put (scalar, non-blocking)
+.TP
+.B 2
+get (scalar, non-blocking)
+.TP
+.B 3
+quiet
+.TP
+.B 4
+fence
+.TP
+.B 5
+barrier
+.TP
+.B 6
+atomic add
+.TP
+.B 7
+fetch and add
+.TP
+.B 8
+compare and swap
+.TP
+.B 9
+put with signal
+.TP
+.B 10
+bulk putmem (non-blocking)
+.TP
+.B 11
+bulk getmem (non-blocking)
+.SH EXAMPLE
+.nf
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "vkshmem.glsl"
+
+layout(local_size_x = 16) in;
+
+layout(set = 0, binding = 1) buffer Result { uint value; } result;
+
+void main() {
+    uint idx = vkshmem_allocation_index(0);
+    if (gl_GlobalInvocationID.x == 0u) {
+        vkshmem_put(idx, 42, 1u);          /* send to PE 1 */
+        vkshmem_quiet();
+    }
+    barrier();
+    if (gl_GlobalInvocationID.x == 0u) {
+        result.value = vkshmem_heap.user_heap_data[idx / 4u];
+    }
+}
+.fi
+.SH NOTES
+Only the invocation whose
+.B gl_GlobalInvocationID.x
+maps to a queue's producer writes its packets; callers should ensure the
+chosen workgroup layout matches
+.BR total_active_warps .
+Queue overflow silently drops packets, so bound the number of in-flight
+commands or insert quiet operations.
+.PP
+The fields
+.BR my_pe ,
+.BR active_epoch ,
+.BR completed_epoch ,
+and
+.B watermark_pending_ops
+are declared in both the C and GLSL headers and must remain layout-compatible.
+.B my_pe
+is the local OpenSHMEM PE rank; shader code should use it, not
+.BR current_vulkan_device_id ,
+to decide whether a target PE is local.
+.PP
+Compile with a Vulkan 1.3 target and include the directory containing
+.B vkshmem.glsl
+(the installed package places it alongside
+.BR vkshmem.h ).
+Because the header contains 64-bit integer fields, shaders must use a GLSL
+version that supports them, for example
+.B #version 460
+with
+.B #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require .
+.SH SEE ALSO
+.BR vkshmem (3),
+.BR glslc (1),
+.BR glslangValidator (1)
+.SH AUTHORS
+Christopher Taylor, Hidden Layer, LLC.
+.SH COPYRIGHT
+Copyright (c) 2026 Hidden Layer, LLC.  Boost Software License, Version 1.0.

@@ -1,0 +1,42 @@
+#
+# Copyright (c) 2026 Hidden Layer, LLC (Christopher Taylor)
+#
+# Distributed under the Boost Software License, Version 1.0. (See accompanying
+# file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
+#
+
+@PACKAGE_INIT@
+
+# Package config for an installed vkshmem build.
+#
+# Provides:
+#   VkShmem::VkShmem        - imported static library target
+#   VkShmem_INCLUDE_DIRS    - installed include directory
+#   VkShmem_LIBRARIES       - VkShmem::VkShmem
+#   VkShmem_GLSL_INCLUDE_DIR - directory containing vkshmem.glsl
+#   VkShmem_OSHCC           - OpenSHMEM-aware compiler used at build time
+#   vkshmem_add_spirv()     - shader compilation helper
+#
+# Consumers still need an OpenSHMEM-aware compiler to link the static library.
+
+include(CMakeFindDependencyMacro)
+find_dependency(Vulkan)
+find_dependency(Threads)
+
+set(VKSHMEM_INCLUDE_DIR "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@")
+if(NOT EXISTS "${VKSHMEM_INCLUDE_DIR}/vkshmem.h")
+    message(FATAL_ERROR "VkShmem: installed header not found in ${VKSHMEM_INCLUDE_DIR}")
+endif()
+set(VKSHMEM_GLSL_INCLUDE_DIR "${VKSHMEM_INCLUDE_DIR}")
+set(VKSHMEM_OSHCC "@OSHCC@")
+
+include("${CMAKE_CURRENT_LIST_DIR}/VkShmemTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/VkShmemShaderTools.cmake")
+
+set(VkShmem_VERSION "@PROJECT_VERSION@")
+set(VkShmem_INCLUDE_DIRS "${VKSHMEM_INCLUDE_DIR}")
+set(VkShmem_LIBRARIES VkShmem::VkShmem)
+set(VkShmem_GLSL_INCLUDE_DIR "${VKSHMEM_GLSL_INCLUDE_DIR}")
+set(VkShmem_OSHCC "${VKSHMEM_OSHCC}")
+
+check_required_components(VkShmem)

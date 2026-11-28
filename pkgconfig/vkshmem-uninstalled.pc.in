@@ -1,0 +1,26 @@
+#
+# Copyright (c) 2026 Hidden Layer, LLC (Christopher Taylor)
+#
+# Distributed under the Boost Software License, Version 1.0. (See accompanying
+# file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
+#
+
+# pkg-config file for using the vkshmem build tree directly (not installed).
+# Configured by CMake into pkgconfig/vkshmem-uninstalled.pc.  Point
+# PKG_CONFIG_PATH at the build-tree pkgconfig directory to use it.
+prefix=@CMAKE_CURRENT_SOURCE_DIR@
+exec_prefix=${prefix}
+libdir=@CMAKE_CURRENT_BINARY_DIR@
+includedir=@CMAKE_CURRENT_SOURCE_DIR@
+
+Name: vkshmem-uninstalled
+Description: Vulkan + OpenSHMEM distributed shared-memory GPU runtime (build tree)
+Version: @PROJECT_VERSION@
+URL: https://github.com/ct-clmsn/vkshmem
+Requires.private: @VKSHMEM_PKGCONFIG_REQUIRES_PRIVATE@
+Libs: -L${libdir} -lvkshmem
+Libs.private: @VKSHMEM_PKGCONFIG_LIBS_PRIVATE@
+Cflags: -I${includedir}
+
+oshcc=@VKSHMEM_OSHCC@
+glsl_include_dir=${includedir}
