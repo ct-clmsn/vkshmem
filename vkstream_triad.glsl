@@ -41,9 +41,9 @@ void main() {
 
         for (uint s = local_id; s < count; s += gl_WorkGroupSize.x) {
             uint idx = batch_base + s;
-            uint b_val = vkshmem_heap.user_heap_data[b_base + idx];
-            uint c_val = vkshmem_heap.user_heap_data[c_base + idx];
-            vkshmem_heap.user_heap_data[a_base + idx] = b_val + (pc.scalar * c_val);
+            uint b_val = vkshmem_load_word(b_base, idx);
+            uint c_val = vkshmem_load_word(c_base, idx);
+            vkshmem_store_word(a_base, idx, b_val + (pc.scalar * c_val));
         }
 
         memoryBarrierBuffer();

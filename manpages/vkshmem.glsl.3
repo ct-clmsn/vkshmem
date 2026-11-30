@@ -35,10 +35,11 @@ glslc \-\-target-env=vulkan1.3 \-fshader-stage=compute \\
 The
 .B vkshmem.glsl
 header provides the shader side of the vkshmem runtime.  It declares the
-layout of the shared heap, a set of allocation and epoch helpers, a low-level
-enqueue primitive, a device-visible completion wait, and wrappers matching the
-host API.  Together these let a compute shader read and write the symmetric
-heap and request OpenSHMEM operations from the host mailbox worker.  Enqueue
+layout of the shared heap, local load and store helpers, a set of allocation
+and epoch helpers, a low-level enqueue primitive, a device-visible completion
+wait, and wrappers matching the host API.  Together these let a compute shader
+read and write the symmetric heap and request OpenSHMEM operations from the
+host mailbox worker.  Enqueue
 is non-blocking; the optional
 .B vkshmem_wait ()
 helper blocks a warp until the host has flushed its commands.
@@ -51,7 +52,8 @@ returned by
 is the user-visible portion of the symmetric heap; offsets passed to the API
 are byte offsets into it.  Scalar values are 32-bit and are addressed as
 .I offset / 4
-array elements.
+array elements.  Shaders may index the array directly, or use the local access
+helpers described below, which make the unit of addressing explicit.
 .SH CONSTANTS
 .TP
 .B VKSHMEM_WARP_SIZE
@@ -90,6 +92,49 @@ is out of range.
 Returns the base offset of one half of an allocation, split for double
 buffering.  The half size is the allocation size divided by two, rounded down
 to a 16-byte boundary.
+.SH LOCAL HEAP ACCESS
+These helpers read and write this PE's copy of the symmetric heap directly.
+They are thin wrappers around
+.IR user_heap_data :
+they add no memory barrier, do not wait for host completion, and do not make
+remote results visible.  Use
+.B memoryBarrierBuffer()
+for intra-dispatch ordering and
+.B vkshmem_wait ()
+when data from queued operations is needed.
+.TP
+.BI "uint vkshmem_load_word(uint word_index)"
+Returns the 32-bit word at 4-byte element index
+.IR word_index .
+.TP
+.BI "uint vkshmem_load_word(uint base_word, uint word_offset)"
+Equivalent to
+.BR vkshmem_load_word "(base_word + word_offset)" .
+This form is convenient for an allocation base plus an element offset.
+.TP
+.BI "void vkshmem_store_word(uint word_index, uint value)"
+Stores
+.I value
+at 4-byte element index
+.IR word_index .
+.TP
+.BI "void vkshmem_store_word(uint base_word, uint word_offset, uint value)"
+Equivalent to
+.BR vkshmem_store_word "(base_word + word_offset, value)" .
+.TP
+.BI "uint vkshmem_load_u32(uint byte_offset)"
+Returns the 32-bit word at
+.IR byte_offset .
+The offset is shifted right by two, so callers should use 4-byte aligned
+offsets.
+.TP
+.BI "void vkshmem_store_u32(uint byte_offset, uint value)"
+Stores
+.I value
+at
+.IR byte_offset ,
+with the same alignment requirement as
+.BR vkshmem_load_u32 ().
 .SH EPOCH HELPERS
 .TP
 .B vkshmem_current_epoch()
@@ -305,7 +350,7 @@ void main() {
     /* All invocations wait uniformly so no warp is left behind at a barrier. */
     vkshmem_wait();
     if (gl_GlobalInvocationID.x == 0u) {
-        result.value = vkshmem_heap.user_heap_data[idx / 4u];
+        result.value = vkshmem_load_u32(idx);
     }
 }
 .fi

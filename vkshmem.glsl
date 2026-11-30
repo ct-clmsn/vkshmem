@@ -65,6 +65,34 @@ layout(set = 0, binding = 0) buffer VkShmemExtendedHeap {
     uint user_heap_data[];
 } vkshmem_heap;
 
+// Local symmetric-heap access (this PE only).  These are plain reads and
+// writes: they add no memory barrier and do not wait for remote operations.
+// _word helpers take 4-byte element indices; _u32 helpers take byte offsets,
+// matching the remote API (put/get/putmem/getmem).
+uint vkshmem_load_word(uint word_index) {
+    return vkshmem_heap.user_heap_data[word_index];
+}
+
+uint vkshmem_load_word(uint base_word, uint word_offset) {
+    return vkshmem_load_word(base_word + word_offset);
+}
+
+void vkshmem_store_word(uint word_index, uint value) {
+    vkshmem_heap.user_heap_data[word_index] = value;
+}
+
+void vkshmem_store_word(uint base_word, uint word_offset, uint value) {
+    vkshmem_store_word(base_word + word_offset, value);
+}
+
+uint vkshmem_load_u32(uint byte_offset) {
+    return vkshmem_load_word(byte_offset >> 2u);
+}
+
+void vkshmem_store_u32(uint byte_offset, uint value) {
+    vkshmem_store_word(byte_offset >> 2u, value);
+}
+
 uint vkshmem_allocation_count() {
     return vkshmem_heap.allocation_count;
 }
@@ -161,7 +189,7 @@ void vkshmem_commit_epoch() {
 
 void vkshmem_put(uint offset, int val, uint target_pe) {
     if (target_pe == vkshmem_heap.my_pe) {
-        vkshmem_heap.user_heap_data[offset / 4u] = uint(val);
+        vkshmem_store_u32(offset, uint(val));
     } else {
         vkshmem_enqueue(VKSHMEM_OP_PUT, offset, target_pe, uint(val), 0u, 0u, 0UL);
     }
