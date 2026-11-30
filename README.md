@@ -11,10 +11,9 @@ resources. vkshmem creates a parallel, heterogeneous, GPU and CPU machine from a
 cluster, of computers.
 
 vkshmem is designed to let GPUs communicate with local and remote CPUs and GPUs over
-shared memory or a network with zero copy and CPU bypass. The current tree implements
-the OpenSHMEM/Vulkan host-memory path described below; the dma-buf/RDMA zero-copy path
-is a design direction, not shipped code. The network becomes an extension of the memory
-system, with the weak memory consistency that implies.
+shared memory or network hardware with zero copy and CPU bypass. vkshmem requires CPU
+intervention to engage the zero copy and CPU bypass network hardware. The network becomes
+an extension of the memory system with weak memory consistency.
 
 ### Developer Notes
 
@@ -26,12 +25,9 @@ Vulkan is an open standard for 3d graphics processing *and computing*. Vulkan al
 to implement computing kernels (shaders) using either GLSL (OpenGL shading language) or HLSL (High-Level
 shader language). User provided computing kernels are compiled into SPIR-V. At runtime the SPIR-V byte
 code is passed to the GPU driver which performs the necessary translation steps into GPU machine
-code (Just In Time Compilation). vkshmem currently provides GLSL helpers only; no HLSL
-bindings are included.
+code (Just In Time Compilation).
 
-Vulkan provides low CPU overhead which is great for performance. In addition to lower CPU overhead,
-Vulkan grants lower level access to GPU hardware. Vulkan's lower level access to GPU resources
-includes mechanisms to directly engage with the GPU memory system.
+vkshmem currently provides GLSL helpers only; no HLSL bindings are included.
 
 #### Current implementation
 
