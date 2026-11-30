@@ -176,7 +176,7 @@ void vkshmem_init(VkPhysicalDevice physicalDevice, VkDevice device, VkInstance i
     }
 
     size_t totalHeapSize = sizeof(VkShmemExtendedHeapHeader) + userHeapSize;
-    host_vk_heap_ptr = shmalloc(totalHeapSize);
+    host_vk_heap_ptr = shmem_malloc(totalHeapSize);
 
     VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
     heap->num_host_pes = shmem_n_pes();
@@ -268,7 +268,7 @@ void vkshmem_finalize(void) {
         vkDestroyInstance(g_instance, NULL);
     }
 
-    if (host_vk_heap_ptr) shfree(host_vk_heap_ptr);
+    if (host_vk_heap_ptr) shmem_free(host_vk_heap_ptr);
     shmem_finalize();
 }
 

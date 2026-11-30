@@ -27,16 +27,19 @@ shader language). User provided computing kernels are compiled into SPIR-V. At r
 code is passed to the GPU driver which performs the necessary translation steps into GPU machine
 code (Just In Time Compilation).
 
-vkshmem currently provides GLSL helpers only; no HLSL bindings are included.
+vkshmem currently provides only GLSL support; HLSL is not currently supported.
 
 #### Current implementation
 
-`vkshmem_init()` calls `shmem_init()` and allocates one symmetric heap with `shmalloc()`.
-The first bytes of that heap are a control header; the remainder is user-visible shared
-memory. The heap is imported into Vulkan with `VK_EXT_external_memory_host`
+`vkshmem_init()` calls `shmem_init()` and allocates one symmetric heap for vulkan compute shaders
+(GLSL) with `shmem_alloc()`. The first bytes of that heap are a control header; the remainder is
+user-visible shared memory. The heap is imported into Vulkan with `VK_EXT_external_memory_host`
 (`VkImportMemoryHostPointerInfoEXT` using
 `VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`) and bound to a `VkBuffer`
 created with `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT`.
+
+`vkshmem_finalize()` calls `shmem_finalize()` and frees the one symemtric heap for vulkan compute
+shaders (GLSL) with `shmem_free()`.
 
 Shaders that include `vkshmem.glsl` access the heap at set 0, binding 0. Operations
 targeting another PE are written as packets into per-warp ring queues in the header.
