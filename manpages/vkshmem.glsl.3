@@ -20,6 +20,7 @@ layout(set = 0, binding = 0) buffer VkShmemExtendedHeap {
     uint watermark_pending_ops;
     AllocationEntry allocations[64];
     WarpQueue warp_queues[32];
+    uint completed_token[32];  // host-published completion token per warp
     uint user_heap_data[];
 } vkshmem_heap;
 .fi
@@ -35,9 +36,12 @@ The
 .B vkshmem.glsl
 header provides the shader side of the vkshmem runtime.  It declares the
 layout of the shared heap, a set of allocation and epoch helpers, a low-level
-enqueue primitive, and wrappers matching the host API.  Together these let a
-compute shader read and write the symmetric heap and request OpenSHMEM
-operations from the host mailbox worker without blocking inside the shader.
+enqueue primitive, a device-visible completion wait, and wrappers matching the
+host API.  Together these let a compute shader read and write the symmetric
+heap and request OpenSHMEM operations from the host mailbox worker.  Enqueue
+is non-blocking; the optional
+.B vkshmem_wait ()
+helper blocks a warp until the host has flushed its commands.
 .PP
 The buffer declared at set 0, binding 0 must be bound to the
 .B VkBuffer
@@ -65,6 +69,11 @@ in
 .B 16u .
 Number of watermarked bulk puts between automatic quiet commands.
 .SH ALLOCATION HELPERS
+.TP
+.BI "uint vkshmem_warp_id()"
+Returns the logical warp index that owns this invocation's command queue:
+.B gl_GlobalInvocationID.x / VKSHMEM_WARP_SIZE % total_active_warps ,
+with a minimum of one active warp.
 .TP
 .BI "uint vkshmem_allocation_count()"
 Returns the number of allocations recorded on the host with
@@ -97,13 +106,71 @@ and issues a buffer memory barrier.  Call this after all work for the current
 epoch has been submitted.
 .SH LOW-LEVEL ENQUEUE
 .TP
-.BI "void vkshmem_enqueue(uint op, uint offset, uint target, uint arg, uint cmp, uint sig_off, uint64_t sig_val)"
+.BI "uint vkshmem_enqueue(uint op, uint offset, uint target, uint arg, uint cmp, uint sig_off, uint64_t sig_val)"
 Appends a command packet to the queue selected by
 .BR "gl_GlobalInvocationID.x / VKSHMEM_WARP_SIZE % total_active_warps" .
 The command is dropped if the queue is full.  A
 .B memoryBarrierBuffer()
-is issued after the append so the host worker observes the packet.  Most
-applications should use the typed wrappers below instead.
+is issued after the append so the host worker observes the packet.  The
+return value is the queue sequence number (token) stored in the packet; it is
+used by
+.BR vkshmem_wait ().
+Most applications should use the typed wrappers below instead.
+.SH COMPLETION WAIT
+.TP
+.BI "uint vkshmem_wait()"
+Enqueues a
+.B VKSHMEM_OP_COMPLETE
+command on the current warp's queue and waits until the host worker publishes
+.B completed_token[warp_id]
+at or beyond that command's token.  The host issues
+.B shmem_quiet ()
+for this command, so all earlier operations enqueued by the same warp are
+flushed before the wait returns.  The returned token may be ignored.
+.PP
+This is the only mechanism that makes remote put/get results visible within
+the
+.I same
+shader dispatch.  Merely calling
+.B vkshmem_quiet ()
+enqueues a coalesced flush and does not stop the shader; see
+.BR vkshmem_quiet ()
+below.  Use a wait when the shader itself will read data written by its queued
+operations, for example after
+.B vkshmem_get ()
+or before reading a word updated by a remote atomic.  Batch several commands
+and wait once: every completion command forces an
+.B shmem_quiet ()
+on the host.
+.PP
+No in-shader wait is needed when a
+.I later
+dispatch will read the data.  End the dispatch, wait for its Vulkan fence on
+the host, call
+.BR vkshmem_wait_for_drain ()
+from
+.BR vkshmem (3),
+and launch the next dispatch; that drain publishes completion tokens for all
+warps.
+.PP
+Completion tokens are tracked
+.I per warp queue .
+A wait on one warp does not cover commands enqueued by a different warp.  For
+a handoff between warps, either end the dispatch and let the host drain, or use
+.B vkshmem_put_signal ()
+to write a signal word that the consuming warp polls directly.  The producer
+calls
+.B vkshmem_wait ()
+to ensure the signal was actually issued; the polling side only spins on the
+word.
+.PP
+Call
+.B vkshmem_wait ()
+uniformly from the invocations that need the result: waiting in only some
+invocations of a workgroup that are otherwise joined by
+.B barrier()
+will deadlock.  Tokens are never published for packets dropped by a full
+queue, so avoid overflow before waiting.
 .SH DEVICE-SIDE API
 .TP
 .BI "void vkshmem_put(uint offset, int val, uint target_pe)"
@@ -112,11 +179,21 @@ Writes a 32-bit value directly when
 is the current device; otherwise enqueues a remote put.
 .TP
 .BI "void vkshmem_get(uint offset, uint target_pe)"
-Enqueues a remote get.  The result is not returned by the function; a
-subsequent quiet/drain must be observed before the local heap is read.
+Enqueues a remote get.  The result is not returned by the function; call
+.B vkshmem_wait ()
+before reading the local heap, or allow the host to call
+.B vkshmem_wait_for_drain ()
+between dispatches.  The host worker uses
+.B shmem_getmem_nbi ()
+with the local heap address as both destination and symmetric source address.
 .TP
 .B vkshmem_quiet()
-Enqueues a quiet that flushes outstanding non-blocking operations.
+Enqueues a coalesced quiet: the host skips
+.B shmem_quiet ()
+when no non-blocking operations are pending.  It does not block the shader
+and does not publish a completion token.  Use
+.B vkshmem_wait ()
+for a blocking completion point.
 .TP
 .B vkshmem_fence()
 Enqueues an ordering fence for operations to the same target PE.
@@ -133,17 +210,30 @@ when the target is the current device, otherwise enqueues a remote atomic add.
 .BI "int vkshmem_fetch_add(uint offset, int val, uint target_pe)"
 Returns the previous value for a local target via
 .BR atomicAdd .
-For a remote target the operation is enqueued and 0 is returned.
+For a remote target the operation is enqueued and 0 is returned.  The host
+worker discards the OpenSHMEM return value, so the 0 must not be treated as a
+result: call
+.B vkshmem_wait ()
+and then read the updated word from
+.B user_heap_data
+to observe the atomic update.  Use the local-target form when the previous
+value is required directly.
 .TP
 .BI "int vkshmem_compare_swap(uint offset, int cond, int val, uint target_pe)"
 Returns the previous value for a local target via
 .BR atomicCompSwap .
-For a remote target the operation is enqueued and 0 is returned.
+For a remote target the operation is enqueued and 0 is returned; as with
+.BR vkshmem_fetch_add (),
+wait and read the word from the heap instead of relying on the return value.
 .TP
 .BI "void vkshmem_put_signal(uint dest_offset, int val, uint sig_offset, uint64_t sig_val, uint target_pe)"
 Enqueues a put with a 64-bit signal value, using
 .B SHMEM_SIGNAL_SET
-semantics on the host.
+semantics on the host.  A consumer that polls the signal word does not itself
+need to wait; the producer calls
+.B vkshmem_wait ()
+so the signal write has been issued before the consumer can observe it.  This
+is also the recommended way to hand off data between different warp queues.
 .TP
 .BI "void vkshmem_putmem(uint dest_offset, uint src_offset, uint size_bytes, uint target_pe)"
 Alias for
@@ -194,6 +284,9 @@ bulk putmem (non-blocking)
 .TP
 .B 11
 bulk getmem (non-blocking)
+.TP
+.B 12
+completion: unconditional host quiet and completion-token publish
 .SH EXAMPLE
 .nf
 #version 460
@@ -208,9 +301,9 @@ void main() {
     uint idx = vkshmem_allocation_index(0);
     if (gl_GlobalInvocationID.x == 0u) {
         vkshmem_put(idx, 42, 1u);          /* send to PE 1 */
-        vkshmem_quiet();
     }
-    barrier();
+    /* All invocations wait uniformly so no warp is left behind at a barrier. */
+    vkshmem_wait();
     if (gl_GlobalInvocationID.x == 0u) {
         result.value = vkshmem_heap.user_heap_data[idx / 4u];
     }
@@ -229,8 +322,9 @@ The fields
 .BR my_pe ,
 .BR active_epoch ,
 .BR completed_epoch ,
+.BR watermark_pending_ops ,
 and
-.B watermark_pending_ops
+.B completed_token
 are declared in both the C and GLSL headers and must remain layout-compatible.
 .B my_pe
 is the local OpenSHMEM PE rank; shader code should use it, not

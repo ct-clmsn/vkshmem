@@ -59,12 +59,16 @@ static double elapsed_sec(const struct timespec* a, const struct timespec* b) {
     return (double)(b->tv_sec - a->tv_sec) + (double)(b->tv_nsec - a->tv_nsec) * 1e-9;
 }
 
+#define FIBONACCI_CONSTANT 0x9E3779B9u
+
 static uint32_t init_b_val(uint32_t pe, uint32_t idx) {
-    return (pe * 131u) + (idx * 0x9E3779B9u) + 1u;
+    return (pe * 131u) + (idx * FIBONACCI_CONSTANT) + 1u;
 }
 
+#define MURMUR_CONSTANT 0x85EBCA6Bu
+
 static uint32_t init_c_val(uint32_t pe, uint32_t idx) {
-    return (pe * 257u) + (idx * 0x85EBCA6Bu) + 7u;
+    return (pe * 257u) + (idx * MURMUR_CONSTANT) + 7u;
 }
 
 static uint32_t expected_triad_val(uint32_t pe, uint32_t scalar, uint32_t idx) {
@@ -252,6 +256,11 @@ static StreamTimingResult run_stream_pass(VkDevice device, VkQueue computeQueue,
         vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
         clock_gettime(CLOCK_MONOTONIC, &t1);
 
+        /* The shader only enqueues putmem commands; it does not call
+         * vkshmem_wait().  Waiting for the Vulkan fence plus this drain is
+         * the synchronization point: the drain flushes pending NBI transfers
+         * and publishes completion tokens for every warp, so the next
+         * dispatch (or the verifier below) can read the results. */
         vkshmem_wait_for_drain();
         clock_gettime(CLOCK_MONOTONIC, &t2);
 
@@ -294,22 +303,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    shmem_init();
-    int me = shmem_my_pe();
-    int np = shmem_n_pes();
-
-    if (opts.show_help) {
-        if (me == 0) print_usage(argv[0]);
-        shmem_finalize();
-        return 0;
-    }
-
-    if (np < 2) {
-        if (me == 0) fprintf(stderr, "Error: vkstream benchmark requires at least 2 PEs.\n");
-        shmem_finalize();
-        return 1;
-    }
-
     VkApplicationInfo appInfo = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "vkshmem STREAM Triad Benchmark",
@@ -321,17 +314,15 @@ int main(int argc, char** argv) {
     };
     VkInstance instance = VK_NULL_HANDLE;
     if (vkCreateInstance(&instInfo, NULL, &instance) != VK_SUCCESS || !instance) {
-        fprintf(stderr, "PE %d: vkCreateInstance failed\n", me);
-        shmem_finalize();
+        fprintf(stderr, "vkCreateInstance failed\n");
         return 1;
     }
 
     uint32_t devCount = 0;
     vkEnumeratePhysicalDevices(instance, &devCount, NULL);
     if (devCount == 0) {
-        fprintf(stderr, "PE %d: No Vulkan physical device found\n", me);
+        fprintf(stderr, "No Vulkan physical device found\n");
         vkDestroyInstance(instance, NULL);
-        shmem_finalize();
         return 1;
     }
     VkPhysicalDevice* devs = (VkPhysicalDevice*)malloc(sizeof(VkPhysicalDevice) * devCount);
@@ -354,9 +345,8 @@ int main(int argc, char** argv) {
     };
     VkDevice device = VK_NULL_HANDLE;
     if (vkCreateDevice(physicalDevice, &dInfo, NULL, &device) != VK_SUCCESS || !device) {
-        fprintf(stderr, "PE %d: vkCreateDevice failed\n", me);
+        fprintf(stderr, "vkCreateDevice failed\n");
         vkDestroyInstance(instance, NULL);
-        shmem_finalize();
         return 1;
     }
 
@@ -368,7 +358,23 @@ int main(int argc, char** argv) {
     size_t total_vec_bytes = vec_bytes * 3u;
     size_t user_heap_bytes = (total_vec_bytes * 2u < TOTAL_HEAP_SIZE) ? (total_vec_bytes * 2u) : TOTAL_HEAP_SIZE;
 
+    /* vkshmem_init() calls shmem_init() and starts the mailbox worker. */
     vkshmem_init(physicalDevice, device, instance, user_heap_bytes, 32, opts.worker_core);
+
+    int me = shmem_my_pe();
+    int np = shmem_n_pes();
+
+    if (opts.show_help) {
+        if (me == 0) print_usage(argv[0]);
+        vkshmem_finalize();
+        return 0;
+    }
+
+    if (np < 2) {
+        if (me == 0) fprintf(stderr, "Error: vkstream benchmark requires at least 2 PEs.\n");
+        vkshmem_finalize();
+        return 1;
+    }
 
     size_t alloc_idx = vkshmem_host_malloc(total_vec_bytes);
     if (alloc_idx == (size_t)-1) {

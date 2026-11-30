@@ -15,7 +15,7 @@ layout(push_constant) uniform PushConstants {
     uint elements_per_vec; // Number of uint32_t elements in each of A, B, C
     uint scalar;           // Triad multiplier
     uint target_pe;        // Target Processing Element for remote A slice updates
-    uint my_pe;            // Local PE rank
+    uint my_pe;            // Kept for push-constant ABI parity; use vkshmem_heap.my_pe
 } pc;
 
 #define BATCH_SIZE 256u
@@ -55,6 +55,9 @@ void main() {
 
             if (pc.target_pe != vkshmem_heap.my_pe) {
                 vkshmem_putmem(chunk_byte_offset, chunk_byte_offset, size_bytes, pc.target_pe);
+                /* No vkshmem_wait() here: this dispatch only produces data.
+                 * The host drains after the Vulkan fence and publishes all
+                 * completion tokens before the next dispatch reads the heap. */
             }
         }
 

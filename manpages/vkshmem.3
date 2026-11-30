@@ -2,7 +2,7 @@
 .\" Distributed under the Boost Software License, Version 1.0.
 .TH VKSHMEM 3 "2026-11-27" "vkshmem 0.1.0" "vkshmem Programmer's Manual"
 .SH NAME
-vkshmem_init, vkshmem_wait_for_drain, vkshmem_finalize,
+vkshmem_init, vkshmem_wait, vkshmem_wait_for_drain, vkshmem_finalize,
 vkshmem_get_storage_buffer, vkshmem_host_malloc, vkshmem_host_free,
 vkshmem_put, vkshmem_get, vkshmem_quiet, vkshmem_fence, vkshmem_barrier,
 vkshmem_atomic_add, vkshmem_fetch_add, vkshmem_compare_swap,
@@ -15,6 +15,7 @@ vkshmem_put_signal, vkshmem_putmem, vkshmem_getmem
 void vkshmem_init(VkPhysicalDevice physicalDevice, VkDevice device,
                   VkInstance instance, size_t userHeapSize,
                   uint32_t activeWarps, int workerCoreId);
+void vkshmem_wait(void);
 void vkshmem_wait_for_drain(void);
 void vkshmem_finalize(void);
 VkBuffer vkshmem_get_storage_buffer(void);
@@ -62,7 +63,12 @@ operations.  Most host wrapper functions append a command to host warp queue
 .BR vkshmem_quiet ()
 or
 .BR vkshmem_wait_for_drain ()
-to establish completion.  Processing elements are numbered from 0 to
+to establish completion.  The worker also publishes a per-warp completion
+token in the heap header, which shader code can observe with
+.BR vkshmem_wait ()
+from
+.BR vkshmem.glsl (3).
+Processing elements are numbered from 0 to
 .IR shmem_n_pes()\-1 .
 All offsets used by this API are byte offsets relative to the start of the
 user heap, i.e. immediately after
@@ -85,10 +91,36 @@ is non-negative the worker thread is pinned to that CPU core.  Call this
 after creating the Vulkan instance/device and before binding the storage
 buffer descriptor in a shader.
 .TP
+.B vkshmem_wait()
+Enqueues a completion command on host warp queue 0 and blocks until the worker
+has flushed it with
+.BR shmem_quiet ()
+and published the completion token.  This is the host counterpart of
+.BR vkshmem_wait ()
+in
+.BR vkshmem.glsl (3),
+and waits only for commands previously enqueued on queue 0.  Use it after host
+wrapper calls when the result is needed immediately, for example after
+.BR vkshmem_get ()
+followed by a read of the local heap.  Each call forces an
+.BR shmem_quiet (),
+so batch several wrappers and wait once.  It does
+.I not
+cover commands enqueued by GPU warps on other queues; use
+.BR vkshmem_wait_for_drain ()
+for those.
+.TP
 .B vkshmem_wait_for_drain()
 Spins until every active warp queue is empty, then calls
-.BR shmem_quiet ().
-Use this before tearing down GPU work that may still be enqueuing commands.
+.BR shmem_quiet ()
+and publishes completion tokens for all active warps.  Use this before tearing
+down GPU work that may still be enqueuing commands, before
+.BR vkshmem_finalize (),
+and between shader dispatches: after waiting for a dispatch's Vulkan fence,
+drain once and then launch the next dispatch.  Because all tokens are published
+here, shaders in the later dispatch do not need to call
+.BR vkshmem_wait ()
+to read data produced earlier.
 .TP
 .B vkshmem_finalize()
 Drains the queues, stops and joins the worker thread, waits for the device to
@@ -190,9 +222,10 @@ into the local heap at
 .SH DATA TYPES
 .TP
 .B ShmemCommandPacket
-The 28-byte command record used by both host and shader producers: operation
+The 40-byte command record used by both host and shader producers: operation
 type, heap offset, target PE, argument value, compare value, signal offset,
-and 64-bit signal value.
+64-bit signal value, and a per-warp token used by
+.BR vkshmem_wait ().
 .TP
 .B WarpQueue
 A pair of atomic head/tail indices and a ring of
@@ -207,8 +240,10 @@ An offset/size pair describing one host allocation.
 .B VkShmemExtendedHeapHeader
 The leading fields of the symmetric heap: device and PE counts, the local PE
 rank, the active warp count, the allocation count, epoch state, the allocation
-table, and the warp queues.  The user heap begins immediately after this
-structure and its layout must match the block declared in
+table, the warp queues, and the per-warp
+.B completed_token
+array.  The user heap begins immediately after this structure and its layout
+must match the block declared in
 .BR vkshmem.glsl .
 .SH EXAMPLE
 .nf
@@ -239,7 +274,9 @@ variable.
 .PP
 The enqueuing wrappers are deliberately asynchronous and the ring has finite
 capacity.  Applications must insert quiet/drain operations often enough to
-prevent producers from lapping consumers.
+prevent producers from lapping consumers.  A completion token is published
+only after a packet has been consumed and the corresponding OpenSHMEM
+operations have been flushed; a token for a dropped packet is never published.
 .PP
 The epoch fields used by the GLSL helpers
 .BR vkshmem_current_epoch ()

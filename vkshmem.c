@@ -25,6 +25,8 @@ static pthread_t mailbox_thread;
 static volatile bool keep_mailbox_running = false;
 static VkDevice g_device = VK_NULL_HANDLE;
 static VkInstance g_instance = VK_NULL_HANDLE;
+static uint32_t g_last_processed_token[MAX_WARPS_PER_DEVICE];
+static inline uint32_t host_enqueue(ShmemCommandPacket pkt);
 
 typedef struct {
     VkShmemExtendedHeapHeader* heap;
@@ -33,6 +35,15 @@ typedef struct {
 
 static inline void* vkshmem_data_ptr(uint32_t byte_offset) {
     return (char*)host_vk_heap_ptr + sizeof(VkShmemExtendedHeapHeader) + byte_offset;
+}
+
+/* Publish the last fully processed token of every warp so shaders waiting in
+ * vkshmem_wait() can observe that the host flushed their queued operations. */
+static void publish_all_completions(VkShmemExtendedHeapHeader* heap) {
+    for (uint32_t w = 0; w < heap->total_active_warps; w++) {
+        atomic_store_explicit(&heap->completed_token[w], g_last_processed_token[w],
+                              memory_order_release);
+    }
 }
 
 static void* extended_mailbox_worker(void* arg) {
@@ -66,44 +77,48 @@ static void* extended_mailbox_worker(void* arg) {
                 void* local_dest = vkshmem_data_ptr(pkt.heap_offset);
 
                 switch (pkt.op_type) {
-                    case 1: // PUT (non-blocking scalar via putmem_nbi)
+                    case VKSHMEM_OP_PUT: // PUT (non-blocking scalar via putmem_nbi)
                         shmem_putmem_nbi(local_dest, (const void*)&(pkt.arg_value), sizeof(uint32_t), (int)pkt.target_pe);
                         pending_nbi = true;
                         coalesced_nbi_ops++;
                         break;
-                    case 2: // GET (non-blocking scalar via getmem_nbi)
+                    case VKSHMEM_OP_GET: // GET (non-blocking scalar via getmem_nbi)
                         shmem_getmem_nbi(local_dest, local_dest, sizeof(uint32_t), (int)pkt.target_pe);
                         pending_nbi = true;
                         coalesced_nbi_ops++;
                         break;
-                    case 3: // QUIET (coalesced completion flush for pending NBI ops)
+                    case VKSHMEM_OP_QUIET: // QUIET (coalesced completion flush for pending NBI ops)
                         if (pending_nbi) {
                             shmem_quiet();
                             pending_nbi = false;
                             coalesced_nbi_ops = 0;
                         }
+                        atomic_store_explicit(&heap->completed_token[w], pkt.token,
+                                              memory_order_release);
                         break;
-                    case 4: // FENCE (ordering between puts to the same target PE)
+                    case VKSHMEM_OP_FENCE: // FENCE (ordering between puts to the same target PE)
                         shmem_fence();
                         break;
-                    case 5: // BARRIER
+                    case VKSHMEM_OP_BARRIER: // BARRIER
                         if (pending_nbi) {
                             shmem_quiet();
                             pending_nbi = false;
                             coalesced_nbi_ops = 0;
                         }
                         shmem_barrier_all();
+                        atomic_store_explicit(&heap->completed_token[w], pkt.token,
+                                              memory_order_release);
                         break;
-                    case 6: // ATOMIC_ADD
+                    case VKSHMEM_OP_ATOMIC_ADD:
                         shmem_int_add((int*)local_dest, (int)pkt.arg_value, (int)pkt.target_pe);
                         break;
-                    case 7: // FETCH_ADD
+                    case VKSHMEM_OP_FETCH_ADD:
                         shmem_int_atomic_fetch_add((int*)local_dest, (int)pkt.arg_value, (int)pkt.target_pe);
                         break;
-                    case 8: // CAS
+                    case VKSHMEM_OP_COMPARE_SWAP: // CAS
                         shmem_int_atomic_compare_swap((int*)local_dest, (int)pkt.cmp_value, (int)pkt.arg_value, (int)pkt.target_pe);
                         break;
-                    case 9: // PUT_SIGNAL
+                    case VKSHMEM_OP_PUT_SIGNAL:
                     {
                         uint64_t* sig_dest = (uint64_t*)vkshmem_data_ptr(pkt.sig_offset);
                         shmem_put_signal((uint8_t*)local_dest, (const uint8_t*)&(pkt.arg_value),
@@ -111,7 +126,7 @@ static void* extended_mailbox_worker(void* arg) {
                                          SHMEM_SIGNAL_SET, (int)pkt.target_pe);
                         break;
                     }
-                    case 10: // PUTMEM_NBI (Coalesced Bulk Non-Blocking Put)
+                    case VKSHMEM_OP_PUTMEM: // PUTMEM_NBI (Coalesced Bulk Non-Blocking Put)
                     {
                         const void* local_src = vkshmem_data_ptr(pkt.cmp_value);
                         shmem_putmem_nbi(local_dest, local_src, (size_t)pkt.sig_offset, (int)pkt.target_pe);
@@ -126,7 +141,7 @@ static void* extended_mailbox_worker(void* arg) {
                         }
                         break;
                     }
-                    case 11: // GETMEM_NBI (Coalesced Bulk Non-Blocking Get)
+                    case VKSHMEM_OP_GETMEM: // GETMEM_NBI (Coalesced Bulk Non-Blocking Get)
                     {
                         void* remote_src = vkshmem_data_ptr(pkt.cmp_value);
                         shmem_getmem_nbi(local_dest, remote_src, (size_t)pkt.sig_offset, (int)pkt.target_pe);
@@ -140,8 +155,18 @@ static void* extended_mailbox_worker(void* arg) {
                         }
                         break;
                     }
+                    case VKSHMEM_OP_COMPLETE: // device-visible completion point
+                        // Unlike the coalesced QUIET above, this always flushes:
+                        // a shader calling vkshmem_wait() must see real completion.
+                        shmem_quiet();
+                        pending_nbi = false;
+                        coalesced_nbi_ops = 0;
+                        atomic_store_explicit(&heap->completed_token[w], pkt.token,
+                                              memory_order_release);
+                        break;
                 }
 
+                g_last_processed_token[w] = pkt.token;
                 head++;
                 atomic_store_explicit(&wq->head, head, memory_order_release);
                 tail = atomic_load_explicit(&wq->tail, memory_order_acquire);
@@ -155,6 +180,7 @@ static void* extended_mailbox_worker(void* arg) {
                 pending_nbi = false;
                 coalesced_nbi_ops = 0;
             }
+            publish_all_completions(heap);
             sched_yield();
         }
     }
@@ -162,6 +188,7 @@ static void* extended_mailbox_worker(void* arg) {
     if (pending_nbi) {
         shmem_quiet();
     }
+    publish_all_completions(heap);
     return NULL;
 }
 
@@ -193,6 +220,8 @@ void vkshmem_init(VkPhysicalDevice physicalDevice, VkDevice device, VkInstance i
     for (uint32_t i = 0; i < MAX_WARPS_PER_DEVICE; i++) {
         atomic_init(&heap->warp_queues[i].head, 0);
         atomic_init(&heap->warp_queues[i].tail, 0);
+        atomic_init(&heap->completed_token[i], 0);
+        g_last_processed_token[i] = 0;
     }
 
     VkBufferCreateInfo bufferInfo = {
@@ -227,6 +256,17 @@ void vkshmem_init(VkPhysicalDevice physicalDevice, VkDevice device, VkInstance i
     pthread_create(&mailbox_thread, NULL, extended_mailbox_worker, threadArgs);
 }
 
+void vkshmem_wait(void) {
+    if (!host_vk_heap_ptr) return;
+
+    VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
+    uint32_t token = host_enqueue((ShmemCommandPacket){VKSHMEM_OP_COMPLETE, 0, 0, 0, 0, 0, 0, 0});
+
+    while ((int32_t)(atomic_load_explicit(&heap->completed_token[0], memory_order_acquire) - token) < 0) {
+        sched_yield();
+    }
+}
+
 void vkshmem_wait_for_drain(void) {
     if (!host_vk_heap_ptr) return;
 
@@ -250,6 +290,7 @@ void vkshmem_wait_for_drain(void) {
         }
     }
     shmem_quiet();
+    publish_all_completions(heap);
 }
 
 void vkshmem_finalize(void) {
@@ -308,46 +349,40 @@ void vkshmem_host_free(void) {
     memset(heap->allocations, 0, sizeof(heap->allocations));
 }
 
-void vkshmem_put(size_t offset, int val, int target_pe) {
+static inline uint32_t host_enqueue(ShmemCommandPacket pkt) {
     VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
     WarpQueue* wq = &heap->warp_queues[0];
     uint32_t tail = atomic_fetch_add(&wq->tail, 1);
-    wq->packets[tail % PER_WARP_QUEUE_CAPACITY] = (ShmemCommandPacket){1, (uint32_t)offset, (uint32_t)target_pe, (uint32_t)val, 0, 0, 0};
+    pkt.token = tail;
+    wq->packets[tail % PER_WARP_QUEUE_CAPACITY] = pkt;
+    return tail;
+}
+
+void vkshmem_put(size_t offset, int val, int target_pe) {
+    host_enqueue((ShmemCommandPacket){VKSHMEM_OP_PUT, (uint32_t)offset, (uint32_t)target_pe,
+                                      (uint32_t)val, 0, 0, 0, 0});
 }
 
 void vkshmem_get(size_t offset, int target_pe) {
-    VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
-    WarpQueue* wq = &heap->warp_queues[0];
-    uint32_t tail = atomic_fetch_add(&wq->tail, 1);
-    wq->packets[tail % PER_WARP_QUEUE_CAPACITY] = (ShmemCommandPacket){2, (uint32_t)offset, (uint32_t)target_pe, 0, 0, 0, 0};
+    host_enqueue((ShmemCommandPacket){VKSHMEM_OP_GET, (uint32_t)offset, (uint32_t)target_pe,
+                                      0, 0, 0, 0, 0});
 }
 
 void vkshmem_quiet(void) {
-    VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
-    WarpQueue* wq = &heap->warp_queues[0];
-    uint32_t tail = atomic_fetch_add(&wq->tail, 1);
-    wq->packets[tail % PER_WARP_QUEUE_CAPACITY] = (ShmemCommandPacket){3, 0, 0, 0, 0, 0, 0};
+    host_enqueue((ShmemCommandPacket){VKSHMEM_OP_QUIET, 0, 0, 0, 0, 0, 0, 0});
 }
 
 void vkshmem_fence(void) {
-    VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
-    WarpQueue* wq = &heap->warp_queues[0];
-    uint32_t tail = atomic_fetch_add(&wq->tail, 1);
-    wq->packets[tail % PER_WARP_QUEUE_CAPACITY] = (ShmemCommandPacket){4, 0, 0, 0, 0, 0, 0};
+    host_enqueue((ShmemCommandPacket){VKSHMEM_OP_FENCE, 0, 0, 0, 0, 0, 0, 0});
 }
 
 void vkshmem_barrier(void) {
-    VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
-    WarpQueue* wq = &heap->warp_queues[0];
-    uint32_t tail = atomic_fetch_add(&wq->tail, 1);
-    wq->packets[tail % PER_WARP_QUEUE_CAPACITY] = (ShmemCommandPacket){5, 0, 0, 0, 0, 0, 0};
+    host_enqueue((ShmemCommandPacket){VKSHMEM_OP_BARRIER, 0, 0, 0, 0, 0, 0, 0});
 }
 
 void vkshmem_atomic_add(size_t offset, int val, int target_pe) {
-    VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
-    WarpQueue* wq = &heap->warp_queues[0];
-    uint32_t tail = atomic_fetch_add(&wq->tail, 1);
-    wq->packets[tail % PER_WARP_QUEUE_CAPACITY] = (ShmemCommandPacket){6, (uint32_t)offset, (uint32_t)target_pe, (uint32_t)val, 0, 0, 0};
+    host_enqueue((ShmemCommandPacket){VKSHMEM_OP_ATOMIC_ADD, (uint32_t)offset, (uint32_t)target_pe,
+                                      (uint32_t)val, 0, 0, 0, 0});
 }
 
 int vkshmem_fetch_add(size_t offset, int val, int target_pe) {
@@ -361,38 +396,30 @@ int vkshmem_compare_swap(size_t offset, int cond, int val, int target_pe) {
 }
 
 void vkshmem_put_signal(size_t dest_offset, int val, size_t sig_offset, uint64_t sig_val, int target_pe) {
-    VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
-    WarpQueue* wq = &heap->warp_queues[0];
-    uint32_t tail = atomic_fetch_add(&wq->tail, 1);
-    wq->packets[tail % PER_WARP_QUEUE_CAPACITY] = (ShmemCommandPacket){9, (uint32_t)dest_offset, (uint32_t)target_pe, (uint32_t)val, 0, (uint32_t)sig_offset, sig_val};
+    host_enqueue((ShmemCommandPacket){VKSHMEM_OP_PUT_SIGNAL, (uint32_t)dest_offset, (uint32_t)target_pe,
+                                      (uint32_t)val, 0, (uint32_t)sig_offset, sig_val, 0});
 }
 
 void vkshmem_putmem(size_t dest_offset, size_t src_offset, size_t size_bytes, int target_pe) {
-    VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
-    WarpQueue* wq = &heap->warp_queues[0];
-    uint32_t tail = atomic_fetch_add(&wq->tail, 1);
-    wq->packets[tail % PER_WARP_QUEUE_CAPACITY] = (ShmemCommandPacket){
-        .op_type = 10,
+    host_enqueue((ShmemCommandPacket){
+        .op_type = VKSHMEM_OP_PUTMEM,
         .heap_offset = (uint32_t)dest_offset,
         .target_pe = (uint32_t)target_pe,
         .arg_value = 0,
         .cmp_value = (uint32_t)src_offset,
         .sig_offset = (uint32_t)size_bytes,
         .sig_value = 0UL
-    };
+    });
 }
 
 void vkshmem_getmem(size_t dest_offset, size_t src_offset, size_t size_bytes, int target_pe) {
-    VkShmemExtendedHeapHeader* heap = (VkShmemExtendedHeapHeader*)host_vk_heap_ptr;
-    WarpQueue* wq = &heap->warp_queues[0];
-    uint32_t tail = atomic_fetch_add(&wq->tail, 1);
-    wq->packets[tail % PER_WARP_QUEUE_CAPACITY] = (ShmemCommandPacket){
-        .op_type = 11,
+    host_enqueue((ShmemCommandPacket){
+        .op_type = VKSHMEM_OP_GETMEM,
         .heap_offset = (uint32_t)dest_offset,
         .target_pe = (uint32_t)target_pe,
         .arg_value = 0,
         .cmp_value = (uint32_t)src_offset,
         .sig_offset = (uint32_t)size_bytes,
         .sig_value = 0UL
-    };
+    });
 }

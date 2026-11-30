@@ -20,6 +20,20 @@
 #define PER_WARP_QUEUE_CAPACITY 64
 #define MAX_ALLOCATIONS 64
 
+/* Host worker opcodes.  Keep in sync with vkshmem.glsl. */
+#define VKSHMEM_OP_PUT          1u
+#define VKSHMEM_OP_GET          2u
+#define VKSHMEM_OP_QUIET        3u
+#define VKSHMEM_OP_FENCE        4u
+#define VKSHMEM_OP_BARRIER      5u
+#define VKSHMEM_OP_ATOMIC_ADD   6u
+#define VKSHMEM_OP_FETCH_ADD    7u
+#define VKSHMEM_OP_COMPARE_SWAP 8u
+#define VKSHMEM_OP_PUT_SIGNAL   9u
+#define VKSHMEM_OP_PUTMEM       10u
+#define VKSHMEM_OP_GETMEM       11u
+#define VKSHMEM_OP_COMPLETE     12u  /* unconditional quiet + publish completion token */
+
 typedef struct {
     uint32_t op_type;
     uint32_t heap_offset;
@@ -28,6 +42,7 @@ typedef struct {
     uint32_t cmp_value;
     uint32_t sig_offset;
     uint64_t sig_value;
+    uint32_t token;             /* per-warp sequence number for completion waits */
 } ShmemCommandPacket;
 
 typedef struct {
@@ -54,11 +69,13 @@ typedef struct {
     uint32_t watermark_pending_ops;
     AllocationEntry allocations[MAX_ALLOCATIONS];
     WarpQueue warp_queues[MAX_WARPS_PER_DEVICE];
+    _Atomic uint32_t completed_token[MAX_WARPS_PER_DEVICE]; /* last fully completed packet token per warp */
     // User symmetric heap data begins immediately after this header struct
 } VkShmemExtendedHeapHeader;
 
 // Lifecycle Functions
 void vkshmem_init(VkPhysicalDevice physicalDevice, VkDevice device, VkInstance instance, size_t userHeapSize, uint32_t activeWarps, int workerCoreId);
+void vkshmem_wait(void);
 void vkshmem_wait_for_drain(void);
 void vkshmem_finalize(void);
 VkBuffer vkshmem_get_storage_buffer(void);
